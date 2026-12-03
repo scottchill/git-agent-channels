@@ -75,6 +75,10 @@ Not recorded yet.
 
 [`docs/post-mortem.md`](docs/post-mortem.md): what worked, what failed and what changed, including how a green test suite and a 147-mutant pass still missed a whole direction of a rule that an independent reviewer's own cases found.
 
+## Feedback
+
+Issues and feedback are welcome, including constructive criticism. I'm not accepting pull requests for now.
+
 ## Limits
 
 - It does not authenticate who wrote a message, a quote or a claimed independent check; those are text in an editable file, and the tool says so. In a review channel it checks only that the author of the counted verdict declared a model different from the requester's (by string: no normalisation beyond case and spaces); it cannot tell that two reviewers share an operator or a co-author, that a verdict was copied, or that the independent reviewer read the verifications by same-model reviewers, which the ledger labels but does not block.
