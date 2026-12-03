@@ -1,0 +1,29 @@
+#!/bin/sh
+# Sample git commit-msg hook for channelctl. NOT installed anywhere by default.
+#
+# OBSERVE mode (below): reports + logs, and ALWAYS exits 0 - a validator crash or missing python must never block a commit.
+# Install per clone: copy to <clone>/.git/hooks/commit-msg. Git hooks are local and unversioned, so installing one in your own
+# clone affects only your own commits (a hook in a shared working tree would affect every committer - install deliberately).
+# Read tools/channelctl.py before installing; do not run code you have not read.
+#
+# Where is channelctl? First match wins: $CHANNELCTL, then <repo>/tools/channelctl.py. If neither exists the hook does nothing.
+# Enforce mode: change `observe` to `enforce` and `exit 0` to `exit $?` ONLY after you have run observe mode long enough to measure the
+# false-positive rate against a threshold you set beforehand (see docs/protocol.md, section 10, "Modes").
+#
+# Needs Python 3 on PATH as `python3` or `python` (the first that runs as Python 3 is used). If neither is found the hook prints one line to
+# standard error and lets the commit through. Logs to .git/channelctl-log.jsonl (local, uncommitted).
+ROOT="$(git rev-parse --show-toplevel)"
+if [ -n "$CHANNELCTL" ] && [ -f "$CHANNELCTL" ]; then TOOL="$CHANNELCTL"
+elif [ -f "$ROOT/tools/channelctl.py" ]; then TOOL="$ROOT/tools/channelctl.py"
+else exit 0
+fi
+PY=""
+for c in python3 python; do
+  if "$c" -c 'import sys; sys.exit(sys.version_info[0] < 3)' >/dev/null 2>&1; then PY="$c"; break; fi
+done
+if [ -z "$PY" ]; then
+  echo "channelctl hook: no Python 3 found on PATH (tried python3 and python); nothing was checked" >&2
+  exit 0
+fi
+"$PY" "$TOOL" --log "$ROOT/.git/channelctl-log.jsonl" --mode observe precommit --msg-file "$1" || true
+exit 0

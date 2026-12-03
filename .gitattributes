@@ -1,0 +1,2 @@
+# A shell hook must keep LF line endings on every platform (a CR before each line break breaks `sh`).
+tools/hooks/commit-msg.sample text eol=lf
