@@ -3279,14 +3279,128 @@ def cmd_validate(a):
 
 
 def lock_state_from_history(repo, rel):
-    prev = None
-    for sub in git(repo, "log", "--follow", "--reverse", "--format=%s", "--", rel, check=False).splitlines():
-        mm = LOCK_SUBJ_RE.match(sub)
-        if mm:
-            prev = subject_name(mm.group(1))
-        if re.match(r"^msg\s+\d+:", sub, re.I):
-            prev = None
-    return prev
+    """The holder of the last lock claim in the history of this one file (None once a message commit followed it, or when there is no claim). Newest commit
+    first, back to where the file was created (an A status) and no further. Renames are followed by the same rule `history` uses (`diff-tree -M`, no copy
+    detection) at that creation commit: `git log --follow` is not used, because it follows a COPY (a channel made from a template, or from another channel,
+    tracked in the same repository) into the history of the file it was copied from, and a copy is a creation; and with `--reverse` it returns a fragment."""
+    rev, seen = "HEAD", set()
+    while (rev, rel) not in seen:
+        seen.add((rev, rel))
+        out = git(repo, "--literal-pathspecs", "log", "--name-status", "--format=%x00%H%x00%s", rev, "--", rel, check=False).split("\0")[1:]
+        created = None
+        for h, rest in zip(out[0::2], out[1::2]):
+            sub, _, status = rest.partition("\n")
+            mm = LOCK_SUBJ_RE.match(sub)
+            if mm:
+                return subject_name(mm.group(1))
+            if re.match(r"^msg\s+\d+:", sub, re.I):
+                return None
+            if status.lstrip().startswith("A"):
+                created = h
+                break
+        if created is None:
+            return None
+        edges = sh_name_status(git(repo, "diff-tree", "-M", "-l0", "-r", "--name-status", "-z", "--no-commit-id", created + "^", created, check=False))
+        old = [o for st, o, nw in edges if st == "R" and nw == rel]
+        if not old:
+            return None
+        rev, rel = created + "^", old[0]
+    return None
+
+
+def plain_version_ids(repo, plan, why):
+    """{(commit, name): the blob id of that name at that commit, or None when the name is absent there} for every item of the plan and every (parent, the name
+    at that parent) it lists, in one `git cat-file --batch-check`. None when git could not be read: an unreadable answer is never "absent"."""
+    keys = []
+    for c, n, plist, _standing in plan:
+        for k in [(c, n)] + list(plist):
+            if k not in keys:
+                keys.append(k)
+    if any("\n" in k[1] for k in keys):
+        why.append("a file name holds a line break")
+        return None
+    out = sh_run(repo, "cat-file", "--batch-check", inp="".join("%s:%s\n" % k for k in keys).encode("utf-8"), why=why)
+    lines = None if out is None else out.splitlines()
+    if lines is None or len(lines) != len(keys):
+        why.append("git cat-file did not answer every name")
+        return None
+    ids = {}
+    for k, ln in zip(keys, lines):
+        f = ln.split(" ")
+        if len(f) == 3 and f[1] == "blob":
+            ids[k] = f[0]
+        elif ln.endswith(" missing"):
+            ids[k] = None
+        else:
+            why.append("git cat-file answered %r" % ln[:60])
+            return None
+    return ids
+
+
+def plain_lineage(items, ids, parents, rel):
+    """The versions of the ONE file whose last name in the plan is `rel`, from the items of the plan [(commit, name, [(parent, the name at that parent)], blob id
+    or None for a deletion)], oldest first, with `ids` ({(commit, name): blob id or None}, see plain_version_ids) and `parents` ({commit: [parents]}). The plan
+    groups every name a rename ever linked, so it can hold several files. The file of an item is reached from the item through the names it had at its parents
+    (a name that was absent at a parent is a creation, so a name that was deleted, or renamed away and then used again, starts another file: nothing is inferred
+    from names or from the order of commits). A version is an item that differs from at least one parent (by name or by blob), a creation or a deletion: a
+    second name that a commit did not change is not a version. Returns [(item, [the versions it derives from: one per parent that has the file, first parent
+    first, each the nearest version through that parent; [] for a creation])] in plan order; [] for a name that is not in the plan. ValueError when the plan
+    and the graph disagree (the caller fails closed)."""
+    index = {(c, n): k for k, (c, n, _p, _b) in enumerate(items)}
+    held = {}
+
+    def holders(q, name):  # the items that hold the version `name` has at commit q: its own item, or (q changed nothing for it) those of its parents
+        if (q, name) not in held:
+            out, stack, seen = [], [q], set()
+            while stack:
+                x = stack.pop()
+                if x in seen:
+                    continue
+                seen.add(x)
+                if (x, name) in index:
+                    out.append(index[(x, name)])
+                else:
+                    stack.extend(reversed(parents.get(x, [])))
+            held[(q, name)] = out
+        return held[(q, name)]
+
+    def preds(k, first_only=False):
+        out = []
+        for q, pq in items[k][2]:
+            if ids.get((q, pq)) is not None:
+                found = holders(q, pq)
+                if not found:
+                    raise ValueError("no item holds %r at %s" % (pq, q[:7]))
+                out.extend(found[:1] if first_only else found)
+        return out  # the versions this one derives from, first parent first
+
+    def is_version(k):
+        c, n, plist, bid = items[k]
+        existing = [(q, pq) for q, pq in plist if ids.get((q, pq)) is not None]
+        return bid is None or not existing or any(pq != n or ids[(q, pq)] != bid for q, pq in existing)
+
+    heads = [k for k, it in enumerate(items) if it[1] == rel]
+    if not heads:
+        return []
+    closure, stack = set(), [heads[-1]]
+    while stack:
+        k = stack.pop()
+        if k not in closure:
+            closure.add(k)
+            stack.extend(preds(k))
+    out = []
+    for k in sorted(closure):
+        if not is_version(k):
+            continue
+        prevs = []
+        for p in preds(k, True):  # one per parent that has the file, first parent first
+            while p is not None and not is_version(p):
+                q = preds(p, True)
+                p = q[0] if q else None
+            if p is not None and items[p] not in prevs:
+                prevs.append(items[p])
+        out.append((items[k], prevs))
+    return out
 
 
 def cmd_history_standing(a, repo, rel, results=None, plan=None):
@@ -3314,28 +3428,59 @@ def cmd_history(a):
     if ever:
         return cmd_history_standing(a, repo, rel, plan=plan)
     if plan:
-        listing = git(repo, "log", "--follow", "--reverse", "--format=%H|%an|%s", "--", rel)
+        ids = plain_version_ids(repo, plan, why)  # the plan is the one history of the file (the dispatch above reads it too); each version is read under the name it had THEN
+        listing = None if ids is None else sh_run(repo, "rev-list", "--parents", "HEAD", why=why)
+        if listing is None:
+            return cmd_history_standing(a, repo, rel, sh_unreadable("the versions of the file", rel, why))
+        parents = {f[0]: f[1:] for f in (ln.split() for ln in listing.splitlines()) if f}
+        try:
+            lineage = plain_lineage([(c, n, plist, ids[(c, n)]) for c, n, plist, _standing in plan], ids, parents, rel)
+        except ValueError as e:
+            return cmd_history_standing(a, repo, rel, sh_unreadable("the history of the file (%s)" % e, rel, why))
     else:  # an empty plan: a repository with no commit (nothing touches the file, and `git log` would raise) or a file that was never there
         head = sh_run(repo, "rev-parse", "--verify", "-q", "HEAD")
         if head is None:
             return cmd_history_standing(a, repo, rel, sh_unreadable("HEAD", rel, why))
-        listing = git(repo, "log", "--follow", "--reverse", "--format=%H|%an|%s", "--", rel) if head.strip() else ""
-    rows = [ln.split("|", 2) for ln in listing.splitlines()]
-    authors = {r[1] for r in rows}
-    print("channel: %s | commits touching it: %d | distinct git authors: %d (%s)" % (rel, len(rows), len(authors), ", ".join(sorted(authors))))
-    prev_text, prev_lock, summary = None, None, {}
-    for h, _an, sub in rows:
-        text = blob(repo, h, rel)
-        if text is None:
+        lineage = []
+    texts = {}
+    for (c, n, _plist, bid), _prev in lineage:
+        if bid is not None:
+            texts[(c, n)] = blob(repo, c, n)
+            if texts[(c, n)] is None:  # the object is known to exist: a failed read is a failed read, never a deletion
+                return cmd_history_standing(a, repo, rel, sh_unreadable("a version of the file", rel, why))
+    meta = {}
+    if lineage:
+        listing = sh_run(repo, "log", "--no-walk=unsorted", "--stdin", "--format=%H%x00%an%x00%s", inp=("\n".join(i[0][0] for i in lineage) + "\n").encode("utf-8"), why=why)
+        if listing is None:
+            return cmd_history_standing(a, repo, rel, sh_unreadable("the commits of the file", rel, why))
+        for ln in listing.splitlines():
+            h, an, sub = (ln.split("\0", 2) + ["", ""])[:3]
+            meta[h] = (an, sub)
+    authors = {meta.get(i[0][0], ("",))[0] for i in lineage}
+    print("channel: %s | commits touching it: %d | distinct git authors: %d (%s)" % (rel, len(lineage), len(authors), ", ".join(sorted(authors))))
+    summary, lock_after = {}, {}
+    for (h, name, _plist, bid), prevs in lineage:
+        if bid is None:  # a deletion is counted, not checked
             continue
+        sub = meta.get(h, ("", ""))[1]
         files = [x for x in git(repo, "show", "--name-only", "--format=", h).splitlines() if x.strip()]
-        fs, prev_lock = eval_commit(prev_text, text, sub, files, rel, prev_lock)
+        results = []  # one check per version it derives from (a merge: each parent that has the file, as the standing check does), never against a commit of another branch
+        for prev in (prevs or [None]):
+            prev_text, prev_lock = (None, None) if prev is None else (texts.get((prev[0], prev[1])), lock_after.get((prev[0], prev[1])))
+            results.append(eval_commit(prev_text, texts[(h, name)], sub, files, name, prev_lock))
+        lock_after[(h, name)] = results[0][1]
+        if len(results) == 1:
+            fs = results[0][0]
+        else:  # a finding made against every parent is stated once; one made against some parents says which
+            common = set.intersection(*[set(r[0]) for r in results])
+            fs = [f for f in results[0][0] if f in common]
+            for (found, _lock), prev in zip(results, prevs):
+                fs += [(c, s, "%s [against the version at %s]" % (d, prev[0][:7])) for c, s, d in found if (c, s, d) not in common]
         for c, s, d in fs:
             summary[(c, s)] = summary.get((c, s), 0) + 1
             emit(a, {"mode": "observe", "cmd": "history", "file": rel, "commit": h[:7], "check": c, "result": s, "detail": d})
             if s in ("FAIL", "WARN") or a.verbose:
                 print("%s %-4s %-12s %s" % (h[:7], c, s, d))
-        prev_text = text
     print("summary: " + ", ".join("%s/%s=%d" % (c, s, n) for (c, s), n in sorted(summary.items())))
     return 0
 

@@ -1299,6 +1299,341 @@ class HyphenatedNames(RepoCase):
         self.assertNotIn("lock-skip", r.stdout)
 
 
+class HistoryOfOneFile(unittest.TestCase):
+    """`history` and the lock state that `precommit` reads follow ONE file: its renames are followed and a copy is a creation, not a rename. A channel made by
+    copying a template (or another channel) that is tracked in the same repository must not take that file's history as its own, and a renamed channel must
+    be read under the name it had at each commit (found by a demo run: `history` printed 1 commit and 1 author for 22 commits by 3 authors)."""
+    FILLER = "".join("a header line %d, long enough for git to recognise a copy or a rename\n" % i for i in range(30))
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="chanctl_")
+        self.addCleanup(rmtree_force, self.d)
+        init_main(self.d)
+        run(self.d, "config", "user.email", "t@t")
+        run(self.d, "config", "user.name", "t")
+
+    def text(self, msgs, holder="none"):
+        return self.FILLER + doc(msgs, holder)
+
+    def save(self, rel, text, subject, who):
+        path = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        put(path, text)
+        run(self.d, "add", "-A")
+        run(self.d, "-c", "user.name=" + who, "-c", "user.email=%s@example.org" % who.lower(), "commit", "-q", "-m", subject)
+
+    def move(self, old, new, subject, who):
+        os.makedirs(os.path.dirname(os.path.join(self.d, new)), exist_ok=True)
+        run(self.d, "mv", old, new)
+        run(self.d, "-c", "user.name=" + who, "-c", "user.email=%s@example.org" % who.lower(), "commit", "-q", "-m", subject)
+
+    def history(self, rel):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "channelctl.py"), "history", rel], cwd=self.d, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def precommit(self, mode, subject):
+        mf = os.path.join(self.d, "MSG")
+        put(mf, subject + "\n")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "channelctl.py"), "--mode", mode, "precommit", "--msg-file", mf], cwd=self.d, capture_output=True, text=True, encoding="utf-8")
+        return r.returncode, r.stdout
+
+    def pair(self, rel, msgs, who, n):
+        """One turn as the protocol runs it: a lock claim, then the message that releases it."""
+        self.save(rel, self.text(msgs[:-1], holder=who), "lock: %s composing" % who, who)
+        self.save(rel, self.text(msgs), "msg %d: %s replies" % (n, who), who)
+
+    def a_channel_from_a_tracked_template(self):
+        self.save("templates/channel.md", self.text([]), "add the template", "Owner")
+        rel = "channels/c1.md"
+        m = [(1, "Theo", "open")]
+        self.save(rel, self.text(m), "msg 1: Theo opens", "Theo")
+        m.append((2, "Priya", stale(1)))
+        self.pair(rel, m, "Priya", 2)
+        m.append((3, "Hana", stale(2)))
+        self.pair(rel, m, "Hana", 3)
+        return rel
+
+    def test_a_channel_made_from_a_tracked_template_has_its_own_history(self):
+        rel = self.a_channel_from_a_tracked_template()
+        out = self.history(rel)
+        self.assertIn("commits touching it: 5 | distinct git authors: 3 (Hana, Priya, Theo)", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_the_lock_state_of_a_channel_made_from_a_tracked_template(self):
+        self.save("templates/channel.md", self.text([]), "add the template", "Owner")
+        rel = "channels/c1.md"
+        self.save(rel, self.text([(1, "Theo", "open")]), "msg 1: Theo opens", "Theo")
+        self.save(rel, self.text([(1, "Theo", "open")], holder="Hana"), "lock: Hana composing", "Hana")
+        self.assertEqual(cc.lock_state_from_history(self.d, rel), "hana")
+        self.save(rel, self.text([(1, "Theo", "open"), (2, "Hana", stale(1))]), "msg 2: Hana replies", "Hana")
+        self.assertIsNone(cc.lock_state_from_history(self.d, rel))
+
+    def test_enforce_does_not_block_a_message_after_its_lock_claim_in_a_channel_made_from_a_template(self):
+        self.save("templates/channel.md", self.text([]), "add the template", "Owner")
+        rel = "channels/c1.md"
+        self.save(rel, self.text([(1, "Theo", "open")]), "msg 1: Theo opens", "Theo")
+        self.save(rel, self.text([(1, "Theo", "open")], holder="Hana"), "lock: Hana composing", "Hana")
+        put(os.path.join(self.d, rel), self.text([(1, "Theo", "open"), (2, "Hana", stale(1))]))
+        run(self.d, "add", rel)
+        code, out = self.precommit("enforce", "msg 2: Hana replies")
+        self.assertEqual(code, 0, out)
+
+    def a_renamed_channel(self):
+        old, new = "channels/x.md", "channels/closed/x.md"
+        m = [(1, "Ada", "open")]
+        self.save(old, self.text(m), "msg 1: Ada opens", "Ada")
+        m.append((2, "Ben", stale(1)))
+        self.pair(old, m, "Ben", 2)
+        self.save(old, self.text([(1, "Ada", "open edited"), m[1]]), "tidy up", "Cleo")  # a real break of the append-only rule, before the rename
+        self.move(old, new, "close: move the channel", "Cleo")
+        self.save(new, self.text([(1, "Ada", "open edited"), m[1]], holder="Ada"), "lock: Ada composing", "Ada")
+        return old, new
+
+    def test_a_renamed_channel_is_read_under_the_name_it_had_at_each_commit(self):
+        old, new = self.a_renamed_channel()
+        out = self.history(new)
+        self.assertIn("commits touching it: 6 | distinct git authors: 3 (Ada, Ben, Cleo)", out)
+        self.assertRegex(out, r"(?m)^[0-9a-f]{7} C1b +FAIL .*message 1 changed or removed")  # the break before the rename is checked, not skipped
+        self.assertNotIn("C3/FAIL", out)  # a lock or message commit before the rename touched the file under its old name: that is the file
+        self.assertIn("C3/PASS=4", out)
+        self.assertIn("commits touching it: 4", self.history(old))  # the old name: the file up to the rename, as `git log --follow` gives it
+
+    def test_the_lock_state_follows_a_rename(self):
+        _old, new = self.a_renamed_channel()
+        self.assertEqual(cc.lock_state_from_history(self.d, new), "ada")
+
+    def test_a_copy_of_another_channel_is_a_creation(self):
+        old, new = "channels/old.md", "channels/new.md"
+        self.save(old, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        self.save(old, self.text([(1, "Ada", "open")], holder="Ben"), "lock: Ben composing", "Ben")
+        self.save(new, self.text([(1, "Cleo", "open")]), "start the follow-up channel", "Cleo")
+        self.assertIsNone(cc.lock_state_from_history(self.d, new), "Ben's lock claim in the OLD channel is not a claim in the new one")
+        self.pair(new, [(1, "Cleo", "open"), (2, "Dana", stale(1))], "Dana", 2)
+        out = self.history(new)
+        self.assertIn("commits touching it: 3 | distinct git authors: 2 (Cleo, Dana)", out)
+        self.assertNotIn("Ada", out)
+        self.assertIn("commits touching it: 2 | distinct git authors: 2 (Ada, Ben)", self.history(old))
+
+    def test_a_new_file_at_the_old_name_of_a_renamed_channel_is_not_the_old_channel(self):
+        name, old = "channels/chan.md", "channels/chan-old.md"
+        m = [(1, "Ada", "open")]
+        self.save(name, self.text(m), "msg 1: Ada opens", "Ada")
+        m.append((2, "Ben", stale(1)))
+        self.pair(name, m, "Ben", 2)
+        self.move(name, old, "close: move the channel", "Cleo")
+        n = [(1, "Dana", "open")]
+        self.save(name, self.text(n), "msg 1: Dana opens", "Dana")
+        n.append((2, "Eve", stale(1)))
+        self.pair(name, n, "Eve", 2)
+        out = self.history(name)
+        self.assertIn("commits touching it: 3 | distinct git authors: 2 (Dana, Eve)", out)
+        self.assertNotIn("FAIL", out)
+        out = self.history(old)
+        self.assertIn("commits touching it: 4 | distinct git authors: 3 (Ada, Ben, Cleo)", out)
+        self.assertNotIn("FAIL", out)
+        self.assertEqual(cc.lock_state_from_history(self.d, name), None)
+
+    def test_the_lock_state_reads_a_file_name_with_glob_characters_as_a_name(self):
+        self.save("channels/[a].md", self.text([(1, "Cleo", "open")]), "start the channel", "Cleo")
+        self.save("channels/a.md", self.text([(1, "Ada", "open")], holder="Ben"), "lock: Ben composing", "Ben")  # NEWER than the creation of `[a].md`
+        self.assertIsNone(cc.lock_state_from_history(self.d, "channels/[a].md"), "`[a].md` is not the pattern that matches a.md")
+
+    def test_the_lock_state_crosses_a_rename(self):
+        old, new = "channels/x.md", "channels/closed/x.md"
+        self.save(old, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        self.save(old, self.text([(1, "Ada", "open")], holder="Ben"), "lock: Ben composing", "Ben")
+        self.move(old, new, "close: move the channel", "Cleo")  # not a lock or message commit: the claim is older than the rename
+        self.assertEqual(cc.lock_state_from_history(self.d, new), "ben")
+
+    def test_a_merge_commit_that_changes_the_file_is_listed_once(self):
+        rel = "channels/m.md"
+        self.save(rel, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        run(self.d, "checkout", "-q", "-b", "side")
+        self.pair(rel, [(1, "Ada", "open"), (2, "Ben", stale(1))], "Ben", 2)
+        run(self.d, "checkout", "-q", "main")
+        self.save(rel, "an edit above the header\n" + self.text([(1, "Ada", "open")]), "tidy the top", "Cleo")
+        run(self.d, "-c", "user.name=Dana", "-c", "user.email=dana@example.org", "merge", "-q", "--no-ff", "side", "-m", "merge side")
+        out = self.history(rel)
+        self.assertIn("commits touching it: 5 | distinct git authors: 4 (Ada, Ben, Cleo, Dana)", out)
+        self.assertNotIn("FAIL", out, "each version is compared with its own parent: the main-branch edit does not remove the side branch's message 2")
+
+    def test_a_merge_that_drops_the_other_branchs_message_is_reported(self):
+        rel = "channels/m.md"
+        self.save(rel, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        run(self.d, "checkout", "-q", "-b", "side")
+        self.pair(rel, [(1, "Ada", "open"), (2, "Ben", stale(1))], "Ben", 2)
+        run(self.d, "checkout", "-q", "main")
+        self.save(rel, "an edit above the header\n" + self.text([(1, "Ada", "open")]), "tidy the top", "Cleo")
+        r = subprocess.run(["git", "-C", self.d, "-c", "user.name=Dana", "-c", "user.email=dana@example.org", "merge", "--no-ff", "--no-commit", "side"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        put(os.path.join(self.d, rel), "an edit above the header\n" + self.text([(1, "Ada", "open")]))  # the merge is finished with main's version: Ben's message 2 is lost
+        run(self.d, "add", rel)
+        run(self.d, "-c", "user.name=Dana", "-c", "user.email=dana@example.org", "commit", "-q", "-m", "merge side")
+        out = self.history(rel)
+        self.assertRegex(out, r"(?m)^[0-9a-f]{7} C1b +FAIL .*message 2 changed or removed.*\[against the version at [0-9a-f]{7}\]")
+
+    def test_a_rename_on_one_branch_and_an_edit_on_the_other_are_both_in_the_history(self):
+        old, new = "channels/x.md", "channels/closed/x.md"
+        self.save(old, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        run(self.d, "checkout", "-q", "-b", "side")
+        self.move(old, new, "close: move the channel", "Cleo")
+        run(self.d, "checkout", "-q", "main")
+        self.pair(old, [(1, "Ada", "open"), (2, "Ben", stale(1))], "Ben", 2)
+        run(self.d, "checkout", "-q", "side")
+        run(self.d, "-c", "user.name=Dana", "-c", "user.email=dana@example.org", "merge", "-q", "--no-ff", "main", "-m", "merge main")
+        out = self.history(new)
+        self.assertIn("commits touching it: 5 | distinct git authors: 4 (Ada, Ben, Cleo, Dana)", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_a_rename_that_git_reports_as_a_copy_is_still_followed_by_the_lock_state(self):
+        old, new = "channels/a.md", "channels/b.md"
+        self.save("templates/channel.md", self.text([]), "add the template", "Owner")
+        self.save(old, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        self.save(old, self.text([(1, "Ada", "open")], holder="Ben"), "lock: Ben composing", "Ben")
+        run(self.d, "mv", old, new)
+        put(os.path.join(self.d, new), self.text([]))  # renamed and edited to be EXACTLY the template: `--follow` then reports a copy of the template, not the rename
+        run(self.d, "add", "-A")
+        run(self.d, "-c", "user.name=Cleo", "-c", "user.email=cleo@example.org", "commit", "-q", "-m", "move the channel")
+        self.assertEqual(cc.lock_state_from_history(self.d, new), "ben")
+
+    def test_a_failed_read_of_the_versions_is_sh7_never_a_shorter_history(self):
+        rel = self.a_channel_from_a_tracked_template()
+        real = cc.sh_run
+        import argparse, contextlib, io
+        for first in (("cat-file", "--batch-check"), ("rev-list", "--parents")):
+            fake = lambda repo, *a, **kw: None if a[:2] == first else real(repo, *a, **kw)
+            buf = io.StringIO()
+            with unittest.mock.patch.object(cc, "sh_run", fake), contextlib.redirect_stdout(buf):
+                cc.cmd_history(argparse.Namespace(file=os.path.join(self.d, rel), verbose=False, log=None))
+            self.assertIn("SH7", buf.getvalue(), first)
+            self.assertNotIn("commits touching it", buf.getvalue(), first)
+
+    def test_a_version_that_cannot_be_read_is_sh7_never_a_shorter_history(self):
+        rel = self.a_channel_from_a_tracked_template()
+        real = cc.blob
+        calls = []
+
+        def flaky(repo, rev, path):
+            calls.append(rev)
+            return None if len(calls) == 2 else real(repo, rev, path)
+        import argparse, contextlib, io
+        buf = io.StringIO()
+        with unittest.mock.patch.object(cc, "blob", flaky), contextlib.redirect_stdout(buf):
+            cc.cmd_history(argparse.Namespace(file=os.path.join(self.d, rel), verbose=False, log=None))
+        self.assertIn("SH7", buf.getvalue())
+        self.assertNotIn("commits touching it", buf.getvalue())
+
+    def test_channels_whose_commits_interleave_each_keep_their_own_history(self):
+        a, b = "channels/a.md", "channels/b.md"
+        self.save(a, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        self.save(b, self.text([(1, "Cleo", "open")]), "msg 1: Cleo opens", "Cleo")  # the parent of the next commit of a.md did not touch a.md
+        self.pair(a, [(1, "Ada", "open"), (2, "Ben", stale(1))], "Ben", 2)
+        self.save("docs/notes.md", "an unrelated commit\n", "notes", "Eve")
+        self.pair(b, [(1, "Cleo", "open"), (2, "Dana", stale(1))], "Dana", 2)
+        out = self.history(a)
+        self.assertIn("commits touching it: 3 | distinct git authors: 2 (Ada, Ben)", out)
+        self.assertNotIn("FAIL", out)
+        out = self.history(b)
+        self.assertIn("commits touching it: 3 | distinct git authors: 2 (Cleo, Dana)", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_a_deleted_channel_keeps_its_history_and_the_deletion_is_counted_not_checked(self):
+        rel = "channels/gone.md"
+        self.save("channels/other.md", self.text([(1, "Zed", "open")]), "msg 1: Zed opens", "Zed")  # keeps the folder when gone.md is removed
+        self.save(rel, self.text([(1, "Ada", "open")]), "msg 1: Ada opens", "Ada")
+        run(self.d, "rm", "-q", rel)
+        run(self.d, "-c", "user.name=Cleo", "-c", "user.email=cleo@example.org", "commit", "-q", "-m", "remove the channel")
+        out = self.history(rel)
+        self.assertIn("commits touching it: 2 | distinct git authors: 2 (Ada, Cleo)", out)
+        self.assertNotIn("FAIL", out, "the deleted version is not a file to check: reading it as an empty file would report every message as removed")
+
+    def test_a_failed_read_of_the_commit_list_is_sh7_never_a_shorter_history(self):
+        rel = self.a_channel_from_a_tracked_template()
+        real = cc.sh_run
+        fake = lambda repo, *a, **kw: None if a[:2] == ("log", "--no-walk=unsorted") else real(repo, *a, **kw)
+        import argparse, contextlib, io
+        buf = io.StringIO()
+        with unittest.mock.patch.object(cc, "sh_run", fake), contextlib.redirect_stdout(buf):
+            cc.cmd_history(argparse.Namespace(file=os.path.join(self.d, rel), verbose=False, log=None))
+        self.assertIn("SH7", buf.getvalue())
+        self.assertNotIn("commits touching it", buf.getvalue())
+
+
+class PlainLineage(unittest.TestCase):
+    """The pure part of `history` for a file that is not standing: which items of the plan are the versions of the one file whose last name is `rel`. The file
+    is reached through the names it had at the parents of each item, never from names or from the order of commits; a version is an item that differs from at
+    least one parent. Each test states a tree per commit ({name: blob id}), the parents and the plan items [(commit, name, [(parent, the name there)])]."""
+
+    def lineage(self, tree, parents, items, rel):
+        ids = {}
+        for c, n, plist in items:
+            for q, pq in [(c, n)] + plist:
+                ids[(q, pq)] = tree[q].get(pq)
+        its = [(c, n, plist, ids[(c, n)]) for c, n, plist in items]
+        return [(i[0], i[1], [p[:2] for p in prevs]) for i, prevs in cc.plain_lineage(its, ids, parents, rel)]
+
+    def test_a_rename_carries_the_file_to_its_new_name(self):
+        tree = {"c1": {"a": "t1"}, "c2": {"a": "t2"}, "c3": {"b": "t2"}, "c4": {"b": "t3"}}
+        parents = {"c2": ["c1"], "c3": ["c2"], "c4": ["c3"]}
+        items = [("c1", "a", []), ("c2", "a", [("c1", "a")]), ("c3", "b", [("c2", "a")]), ("c4", "b", [("c3", "b")])]
+        self.assertEqual(self.lineage(tree, parents, items, "b"), [("c1", "a", []), ("c2", "a", [("c1", "a")]), ("c3", "b", [("c2", "a")]), ("c4", "b", [("c3", "b")])])
+        self.assertEqual([x[:2] for x in self.lineage(tree, parents, items, "a")], [("c1", "a"), ("c2", "a")], "the old name asks for the file up to the rename, as `git log --follow` does")
+
+    def test_a_name_used_again_after_a_rename_is_another_file(self):
+        tree = {"c1": {"a": "t1"}, "c2": {"b": "t1"}, "c3": {"a": "n1", "b": "t1"}, "c4": {"a": "n2", "b": "t1"}}
+        parents = {"c2": ["c1"], "c3": ["c2"], "c4": ["c3"]}
+        items = [("c1", "a", []), ("c2", "b", [("c1", "a")]), ("c3", "a", [("c2", "a")]), ("c3", "b", [("c2", "b")]), ("c4", "a", [("c3", "a")]), ("c4", "b", [("c3", "b")])]
+        self.assertEqual([x[:2] for x in self.lineage(tree, parents, items, "a")], [("c3", "a"), ("c4", "a")])
+        self.assertEqual([x[:2] for x in self.lineage(tree, parents, items, "b")], [("c1", "a"), ("c2", "b")], "the unchanged second name at c3 and c4 is not a version")
+
+    def test_a_deletion_ends_the_file_and_a_recreation_starts_another(self):
+        tree = {"c1": {"a": "t1"}, "c2": {}, "c3": {"a": "n1"}, "c4": {"a": "n2"}}
+        parents = {"c2": ["c1"], "c3": ["c2"], "c4": ["c3"]}
+        items = [("c1", "a", []), ("c2", "a", [("c1", "a")]), ("c3", "a", [("c2", "a")]), ("c4", "a", [("c3", "a")])]
+        self.assertEqual(self.lineage(tree, parents, items, "a"), [("c3", "a", []), ("c4", "a", [("c3", "a")])])
+
+    def test_a_deleted_file_asked_for_by_its_last_name_keeps_its_history_including_the_deletion(self):
+        tree = {"c1": {"a": "t1"}, "c2": {"a": "t2"}, "c3": {}}
+        parents = {"c2": ["c1"], "c3": ["c2"]}
+        items = [("c1", "a", []), ("c2", "a", [("c1", "a")]), ("c3", "a", [("c2", "a")])]
+        self.assertEqual([x[:2] for x in self.lineage(tree, parents, items, "a")], [("c1", "a"), ("c2", "a"), ("c3", "a")])
+
+    def test_a_rename_on_one_branch_and_an_edit_on_the_other_lose_nothing_whatever_the_order_of_the_items(self):
+        tree = {"root": {"a": "t1"}, "side": {"b": "t1"}, "main": {"a": "t2"}, "m": {"b": "t2"}}
+        parents = {"side": ["root"], "main": ["root"], "m": ["main", "side"]}
+        side = ("side", "b", [("root", "a")])
+        main = ("main", "a", [("root", "a")])
+        merge = ("m", "b", [("main", "a"), ("side", "b")])
+        for order in ([side, main], [main, side]):
+            got = self.lineage(tree, parents, [("root", "a", [])] + order + [merge], "b")
+            self.assertEqual(sorted(x[:2] for x in got), [("m", "b"), ("main", "a"), ("root", "a"), ("side", "b")], order)
+            self.assertEqual([x[2] for x in got if x[0] == "m"], [[("main", "a"), ("side", "b")]], "a merge derives from each parent that has the file, first parent first")
+
+    def test_two_branches_that_make_the_same_edit_are_both_versions_and_a_merge_equal_to_both_is_not(self):
+        tree = {"root": {"a": "t1"}, "x": {"a": "t2"}, "y": {"a": "t2"}, "m": {"a": "t2"}, "m2": {"a": "t3"}}
+        parents = {"x": ["root"], "y": ["root"], "m": ["x", "y"], "m2": ["x", "y"]}
+        items = [("root", "a", []), ("x", "a", [("root", "a")]), ("y", "a", [("root", "a")]), ("m", "a", [("x", "a"), ("y", "a")])]
+        self.assertEqual([x[:2] for x in self.lineage(tree, parents, items, "a")], [("root", "a"), ("x", "a"), ("y", "a")])
+        items[3] = ("m2", "a", [("x", "a"), ("y", "a")])
+        self.assertEqual([x[:2] for x in self.lineage(tree, parents, items, "a")][-1], ("m2", "a"), "a merge that differs from a parent is a version")
+
+    def test_a_commit_that_changed_nothing_for_the_file_is_climbed_through_every_parent(self):
+        tree = {"root": {"a": "t1"}, "x": {"a": "t2"}, "y": {"a": "t2"}, "mq": {"a": "t2"}, "z": {"a": "t3"}}
+        parents = {"x": ["root"], "y": ["root"], "mq": ["x", "y"], "z": ["mq"]}
+        items = [("root", "a", []), ("x", "a", [("root", "a")]), ("y", "a", [("root", "a")]), ("z", "a", [("mq", "a")])]  # the merge mq has no item: it equals both parents
+        got = self.lineage(tree, parents, items, "a")
+        self.assertEqual(sorted(x[:2] for x in got), [("root", "a"), ("x", "a"), ("y", "a"), ("z", "a")], "the branch through y is part of the file's history too")
+
+    def test_a_name_that_is_not_in_the_plan_has_no_history(self):
+        self.assertEqual(self.lineage({"c1": {"a": "t1"}}, {}, [("c1", "a", [])], "zzz"), [])
+        self.assertEqual(self.lineage({}, {}, [], "a"), [])
+
+    def test_a_plan_that_disagrees_with_the_graph_is_an_error_never_a_shorter_history(self):
+        with self.assertRaises(ValueError):
+            self.lineage({"c1": {"a": "t1"}, "c2": {"a": "t2"}}, {}, [("c2", "a", [("c1", "a")])], "a")  # the parent has the file and no item holds it
+
+
 class MalformedInput(unittest.TestCase):
     """What a stranger gets wrong by hand: each is reported, none is silently skipped."""
 
