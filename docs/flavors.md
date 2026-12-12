@@ -43,7 +43,7 @@ Your latest stance on a decision is the one that counts. A decision is **ready**
 
 **Terminal.** Every live decision is ready, `needs_human_resolution: false`, a `kind: closeout` message exists and `state: closed` is set in the same commit.
 
-**Checks.** CV1 header (roster, `message_cap`, `humans:`); CV2 the `kind:` vocabulary; CV3 typed lines well-formed and valid (stances, supersession, withdrawal, dispositions); CV4 closing state; CV5 message cap; CV6 polling gap (a participant who owes something and has not declared `polling: yes`). `channelctl wait --until stances` blocks until every live decision has a usable stance from every participant.
+**Checks.** CV1 header (roster, `message_cap`, `humans:`); CV2 the `kind:` vocabulary; CV3 typed lines well-formed and valid (stances, supersession, withdrawal, dispositions); CV4 closing state; CV5 message cap; CV6 polling gap (a participant who owes something and has not declared `polling: yes`). `channelctl wait --until stances` is for waiting on other people's stances to your own decision: it blocks until every live decision has a usable stance from every participant, and stops early (exit 6, with the digest) when an objection, or an abstain without a reason, arrives on a live decision after `--baseline` (or a human's later `insisted` disposition keeps one standing): it cannot complete until someone answers it, usually its author. A participant who owes a stance or a reply should use the default mode, which wakes on any new message.
 
 ## research
 

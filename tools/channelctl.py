@@ -16,7 +16,10 @@ Subcommands
                              --watch-lock also wakes on a lock_holder change (parsed from the ## Status block only).
                              --until stances (`flavor: convergence` only; exit 2 otherwise): ignore intermediate changes and block until every live decision has
                              a usable stance from every participant (or the channel is closed), then print the digest and exit 0; on timeout (3) print who
-                             still owes and a ready re-invocation prompt for each.
+                             still owes and a ready re-invocation prompt for each. It does NOT ignore a stance that cannot count (an objection, or an abstain
+                             without a reason) posted after --baseline (default: the last message when the wait starts): it stops with the digest and exit 6,
+                             because that decision cannot complete until someone answers it (typically the decision's author: revise, supersede, withdraw).
+                             Use it to wait on OTHER people's stances to your own decision; whoever owes a stance or a reply should use the default mode.
   drop-claim [--me NAME]     safe recovery after a REJECTED lock-claim push: verifies the fetch succeeded, your only unpushed commit is `lock: <you> composing`
                              (you = --me, else the first word of git config user.name), that commit changed exactly one channel file, and nothing is
                              staged, then `git reset --keep origin/<branch>` (never a merge, never --hard). Refuses (exit 2) otherwise - then stop and ask your human.
@@ -3621,10 +3624,35 @@ def cmd_inbox(a):
     return 0
 
 
+def stances_that_cannot_count(s, base):
+    """The (decision, name, state, stance message, message since which it stands) of every stance on a live decision that cannot count (an objection, or an abstain without a reason) and
+    was put in that state by a message numbered above `base`: the stance itself, or a later human `insisted` disposition that keeps it standing (a
+    human who dropped an objection and then insists on it reinstates it). Such a decision cannot complete until someone answers it, so a waiter must be told."""
+    out = []
+    for d in s["decisions"]:
+        if not d["live"]:
+            continue
+        for r in d["rows"]:
+            st = d["stances"].get(nk(r["name"]))
+            if r["state"] not in ("objects", "abstain-no-reason") or not st:
+                continue
+            since, dd = st["n"], d["disp"].get(nk(r["name"]))
+            if dd and dd["seq"] > st["seq"]:
+                since = max(since, dd["n"])
+            if since > base:
+                out.append((d["n"], r["name"], r["state"], st["n"], since))
+    return sorted(out, key=lambda x: (x[4], x[0], nk(x[1])))
+
+
 def wait_stances(a):
     """`wait --until stances`: block until every live decision of a `flavor: convergence` channel has a usable stance from every participant
-    (or the channel is closed), then print the digest. Exit 0 = all in or closed, 2 = not a convergence channel or unreadable at the start,
-    3 = timed out (prints who still owes), 4 = DIVERGED (as the default mode), 5 = timed out and every `git pull` failed (the remote was never read).
+    (or the channel is closed), then print the digest. It also stops, with the digest, when a stance that cannot count (an objection, or an abstain without
+    a reason) arrives on a live decision in a message numbered above the baseline (`--baseline`, default: the file's last message when the wait starts):
+    that decision cannot complete until someone answers it, so waiting on would only wait on the one who must act (the decision's author, typically).
+    A stance at or below the baseline counts as already read, so a waiter that re-waits after reading it is not woken again by the same message.
+    Exit 0 = all in or closed, 2 = not a convergence channel or unreadable at the start,
+    3 = timed out (prints who still owes), 4 = DIVERGED (as the default mode), 5 = timed out and every `git pull` failed (the remote was never read),
+    6 = a stance that cannot count arrived after the baseline (an objection to answer).
     A channel file that becomes unreadable mid-wait is retried until the deadline: it never crashes the poll."""
     import time
     ap = os.path.abspath(a.file)
@@ -3655,8 +3683,9 @@ def wait_stances(a):
         print("--until stances needs a readable channel that declares `flavor: convergence`: %s" % err, flush=True)
         return 2
     deadline = time.time() + a.max_minutes * 60
-    print("waiting on %s until every live decision has a usable stance from every participant (now: %s); every %ds; up to %g min%s" % (
-        os.path.basename(ap), ", ".join("%s owes %s" % (n, "; ".join(w)) for n, w in s["owed"]) or "no stance owed", a.interval, a.max_minutes, " (no pull)" if a.no_pull else ""), flush=True)
+    base = a.baseline if a.baseline is not None else s["last"]
+    print("waiting on %s until every live decision has a usable stance from every participant (now: %s); also stops on an objection, or an abstain without a reason, after message #%d; every %ds; up to %g min%s" % (
+        os.path.basename(ap), ", ".join("%s owes %s" % (n, "; ".join(w)) for n, w in s["owed"]) or "no stance owed", base, a.interval, a.max_minutes, " (no pull)" if a.no_pull else ""), flush=True)
     last_good = s
     pulls = failed = 0
     last_err = ""
@@ -3690,6 +3719,22 @@ def wait_stances(a):
                     last_good = s2  # report from the newest readable state
                 else:
                     err = err2
+            else:
+                blockers = stances_that_cannot_count(s, base)
+                if blockers:
+                    time.sleep(min(a.interval, 1))  # the same second read as for success: a half-written file never ends the wait
+                    s2, err2, text2 = state()
+                    if s2 is not None and text2 == text:
+                        print("OBJECTION TO ANSWER: %s. The decision cannot be complete until someone answers it (its author revises or supersedes it or withdraws it, or the human resolves it); this wait stops here instead of waiting for stances that cannot all arrive." % "; ".join(
+                            "%s %s #%d (in #%d%s)" % (nm, "objects to" if st == "objects" else "abstains from, without a reason,", dn, mn, ", kept standing by a human's disposition in #%d" % since if since != mn else "")
+                            for dn, nm, st, mn, since in blockers), flush=True)
+                        print(convergence_digest(s, os.path.basename(ap), False), flush=True)
+                        return 6
+                    note = "The channel changed between two reads, so a stance that cannot count was not reported as final."
+                    if s2 is not None:
+                        last_good = s2
+                    else:
+                        err = err2
         if time.time() >= deadline:
             print("TIMEOUT: stances still owed after %g min; last_message=%s.%s%s%s" % (a.max_minutes, last_good["status"]["last_message"], (" %s" % note) if note else "",
                   (" The channel is now %s; this is the last readable state." % err) if err else "", pull_note(pulls, failed, last_err)), flush=True)
@@ -3701,7 +3746,7 @@ def wait_stances(a):
 def cmd_wait(a):
     """Polling in one command: blocks until the channel's last_message / highest message differs from the baseline, or times out.
     Run it as a background/async process after you post (protocol section 5). Exit 0 = changed, 3 = timed out, 4 = DIVERGED, 5 = timed out and every
-    `git pull` failed (the remote was never read). `--until stances`: see wait_stances."""
+    `git pull` failed (the remote was never read). `--until stances`: see wait_stances (it also has exit 6, an objection to answer)."""
     if getattr(a, "until", "change") == "stances":
         return wait_stances(a)
     import time
@@ -3828,7 +3873,7 @@ def main():
             p.add_argument("--max-minutes", type=float, default=180, help="give up after this long (default 180)")
             p.add_argument("--no-pull", action="store_true", help="do not git pull (tests)")
             p.add_argument("--watch-lock", action="store_true", help="also wake when lock_holder changes (e.g. the lock becomes free so you can claim it); parsed from the ## Status block only")
-            p.add_argument("--until", choices=["change", "stances"], default="change", help="change (default): wake on any change. stances: for `flavor: convergence`, block until every live decision has a usable stance from every participant (or the channel is closed), then print the digest; on timeout print who still owes")
+            p.add_argument("--until", choices=["change", "stances"], default="change", help="change (default): wake on any change. stances: for `flavor: convergence`, block until every live decision has a usable stance from every participant (or the channel is closed), then print the digest; it also stops (exit 6) when an objection, or an abstain without a reason, arrives on a live decision after --baseline, because only an answer to it can complete the decision; on timeout print who still owes")
         if name == "precommit":
             p.add_argument("--msg-file")
         if name == "drop-claim":

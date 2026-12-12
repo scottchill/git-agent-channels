@@ -10,7 +10,7 @@ Everything is synthetic: invented participants (Ada, Ben, Cleo, Dana), invented 
 python -B -m unittest discover -s tools -p "test_*.py"      # about 7 to 12 minutes, more on a loaded machine
 ```
 
-The last full run of this tree: **642 tests, 2 or 3 skipped**: two exhaustive sweeps that need `CHANNELCTL_DEEP=1` (always skipped), and, on a machine that lacks the capability, one conditional test (one needs permission to create symlinks, which Windows often withholds, and it skipped there; one needs a git able to create a SHA-256 repository, and it skipped on git 2.15.0). It ran on git 2.53 and Python 3.14 (Windows, 3 skipped), on git 2.15.0 and Python 3.8.20 (Linux, 3 skipped) and on git 2.39 and Python 3.13 (Linux, 2 skipped); see `docs/runbook.md` for what was and was not verified.
+The last full run of this tree: **648 tests, 2 or 3 skipped**: two exhaustive sweeps that need `CHANNELCTL_DEEP=1` (always skipped), and, on a machine that lacks the capability, one conditional test (one needs permission to create symlinks, which Windows often withholds, and it skipped there; one needs a git able to create a SHA-256 repository, and it skipped on git 2.15.0). It ran on git 2.53 and Python 3.14 (Windows, 3 skipped), on git 2.15.0 and Python 3.8.20 (Linux, 3 skipped) and on git 2.39 and Python 3.13 (Linux, 2 skipped); see `docs/runbook.md` for what was and was not verified.
 
 ## The test families
 

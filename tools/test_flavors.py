@@ -1014,6 +1014,117 @@ class PollingView(unittest.TestCase):
         d = cc.workflow_digest(s, "w.md")
         self.assertIn("Re-invocation prompt for Ben", d)
 
+    def test_wait_until_stances_stops_on_an_objection_or_a_bare_abstain_after_the_baseline(self):
+        # the author of a decision waits for stances; an objection means they can never all arrive until the author answers it
+        with tempfile.TemporaryDirectory() as d:
+            def put(name, text):
+                f = os.path.join(d, name)
+                put_lf(f, text)
+                return f
+            common = ("--until", "stances", "--no-pull", "--max-minutes", "0", "--interval", "1")
+            objected = put("objected.md", channel("convergence", [D1, M("Ben", "note", "objection: #1 | reason: it breaks X")]))
+            rc, out = self.run_tool("wait", objected, *common, "--baseline", "1")
+            self.assertEqual(rc, 6)
+            self.assertIn("OBJECTION TO ANSWER: Ben objects to #1 (in #2)", out)
+            self.assertIn("objects: Ben", out)  # the digest follows
+            self.assertNotIn("TIMEOUT", out)
+            for already_read in (("--baseline", "2"), ()):  # at the baseline, or no baseline (the last message): already read, so the same message does not wake it again
+                rc, out = self.run_tool("wait", objected, *common, *already_read)
+                self.assertEqual((rc, "TIMEOUT: stances still owed" in out), (3, True), already_read)
+            bare = put("bare.md", channel("convergence", [D1, M("Ben", "note", "abstain: #1")]))
+            rc, out = self.run_tool("wait", bare, *common, "--baseline", "1")
+            self.assertEqual(rc, 6)
+            self.assertIn("Ben abstains from, without a reason, #1 (in #2)", out)
+            reasoned = put("reasoned.md", channel("convergence", [D1, M("Ben", "note", "abstain: #1 | reason: not my area")]))
+            rc, _ = self.run_tool("wait", reasoned, *common, "--baseline", "1")
+            self.assertEqual(rc, 3)  # a usable abstain is not an objection: Cleo still owes
+
+    def test_wait_until_stances_is_not_stopped_by_an_objection_that_no_longer_blocks(self):
+        with tempfile.TemporaryDirectory() as d:
+            common = ("--until", "stances", "--no-pull", "--max-minutes", "0", "--interval", "1", "--baseline", "1")
+            objection = M("Ben", "note", "objection: #1 | reason: x")
+            for name, msgs, closed, want in (
+                    ("signed.md", [D1, objection, M("Ben", "note", "signoff: #1"), M("Cleo", "note", "signoff: #1")], False, 0),  # withdrawn by the objector: all in
+                    ("superseded.md", [D1, objection, M("Ada", "decision", "supersedes: #1", "signoff: #3")], False, 3),  # the objection is on a decision that is gone
+                    ("withdrawn.md", [D1, objection, M("Ada", "note", "withdrawn: #1")], False, 3),
+                    ("human.md", [D1, objection, drop("Dana", 1, "dropped")], False, 3),  # the human resolved it; Cleo still owes
+                    ("closed.md", [D1, objection, M("Ada", "closeout", "")], True, 0)):  # a closed channel is reported closed first
+                f = os.path.join(d, name)
+                put_lf(f, channel("convergence", msgs, closed=closed))
+                rc, out = self.run_tool("wait", f, *common)
+                self.assertEqual(rc, want, (name, out))
+                self.assertNotIn("OBJECTION TO ANSWER", out, name)
+
+    def test_an_objection_that_arrives_while_waiting_wakes_the_wait(self):
+        from unittest import mock
+        import argparse, contextlib, io
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "c.md")
+            put_lf(f, channel("convergence", [D1]))
+            n = []
+
+            def arrive(_secs):  # the first sleep is the poll interval: Ben's objection lands during it
+                n.append(1)
+                if len(n) == 1:
+                    put_lf(f, channel("convergence", [D1, M("Ben", "note", "objection: #1 | reason: no")]))
+            out = io.StringIO()
+            ns = argparse.Namespace(file=f, until="stances", no_pull=True, max_minutes=1, interval=1, baseline=None, watch_lock=False)
+            with mock.patch("time.sleep", side_effect=arrive), contextlib.redirect_stdout(out):
+                rc = cc.cmd_wait(ns)
+            self.assertEqual(rc, 6)
+            self.assertIn("Ben objects to #1 (in #2)", out.getvalue())
+
+    def test_a_stance_that_cannot_count_needs_the_same_file_on_two_reads_before_it_ends_the_wait(self):
+        from unittest import mock
+        import argparse, contextlib, io
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "c.md")
+            text = channel("convergence", [D1, M("Ben", "note", "objection: #1 | reason: no")])
+            put_lf(f, text)
+            n = []
+
+            def rewrite(_secs):  # the file keeps changing between the two reads of every iteration
+                n.append(1)
+                put_lf(f, text + "\n<!-- edited %d -->\n" % len(n))
+            out = io.StringIO()
+            ns = argparse.Namespace(file=f, until="stances", no_pull=True, max_minutes=0.0005, interval=1, baseline=1, watch_lock=False)
+            with mock.patch("time.sleep", side_effect=rewrite), contextlib.redirect_stdout(out):
+                rc = cc.cmd_wait(ns)
+            self.assertEqual(rc, 3)
+            self.assertNotIn("OBJECTION TO ANSWER", out.getvalue())
+            self.assertIn("a stance that cannot count was not reported as final", out.getvalue())
+
+    def test_a_complete_decision_and_a_stance_that_cannot_count_never_hold_together(self):
+        # the invariant behind exit 0 versus exit 6, executed over every combination of two participants' stances rather than read off the two predicates
+        stances = (None, "signoff: #1", "abstain: #1 | reason: r", "abstain: #1", "objection: #1 | reason: r")
+        for ben in stances:
+            for cleo in stances:
+                for disp in (None, "dropped", "accepted", "insisted"):
+                    msgs = [D1] + [M(w, "note", st) for w, st in (("Ben", ben), ("Cleo", cleo)) if st]
+                    if disp:
+                        msgs.append(drop("Dana", 1, disp, quote=False, part="Ben"))
+                    s = cv(msgs)
+                    ok = all(r["ok"] for r in decision(s, 1)["rows"])
+                    bad = [r["name"] for r in decision(s, 1)["rows"] if r["state"] in ("objects", "abstain-no-reason")]
+                    got = sorted((x[1] for x in cc.stances_that_cannot_count(s, 0)), key=cc.nk)
+                    self.assertEqual(got, sorted(bad, key=cc.nk), (ben, cleo, disp))
+                    self.assertFalse(ok and got, (ben, cleo, disp))
+
+    def test_a_human_who_insists_on_an_objection_after_the_baseline_wakes_the_wait(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "c.md")
+            objection = M("Ben", "note", "objection: #1 | reason: x")
+            common = ("--until", "stances", "--no-pull", "--max-minutes", "0", "--interval", "1")
+            put_lf(f, channel("convergence", [D1, objection, drop("Dana", 1, "dropped"), drop("Dana", 1, "insisted")]))
+            rc, out = self.run_tool("wait", f, *common, "--baseline", "3")  # read up to the human's `dropped`; the later `insisted` reinstates the objection
+            self.assertEqual(rc, 6)
+            self.assertIn("Ben objects to #1 (in #2, kept standing by a human's disposition in #4)", out)
+            rc, _ = self.run_tool("wait", f, *common, "--baseline", "4")
+            self.assertEqual(rc, 3)  # read it all: not woken again
+            put_lf(f, channel("convergence", [D1, objection, drop("Dana", 1, "dropped")]))
+            rc, _ = self.run_tool("wait", f, *common, "--baseline", "2")
+            self.assertEqual(rc, 3)  # a `dropped` that resolves the objection does not wake it (Cleo still owes)
+
     def test_wait_until_stances(self):
         with tempfile.TemporaryDirectory() as d:
             def put(name, text):
