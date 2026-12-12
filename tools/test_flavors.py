@@ -1214,5 +1214,42 @@ class PollingView(unittest.TestCase):
                 self.assertNotIn("CHANNEL CLOSED", out, name)
 
 
+class RecordedConvergenceExample(unittest.TestCase):
+    """The third recorded example (`tools/examples/recorded/2026-12-12-DemoRecordings.md`): a real convergence channel, published UNALTERED (not
+    cleansed): three agents and the owner deciding what demos of this repository to record. The tests pin what the tool reports for it."""
+    PATH = os.path.join(HERE, "examples", "recorded", "2026-12-12-DemoRecordings.md")
+
+    def setUp(self):
+        with open(self.PATH, encoding="utf-8") as fh:
+            self.t = fh.read()
+
+    def test_it_validates_cleanly_and_is_terminal(self):
+        res = cc.static_checks(self.t, now=cc.datetime.datetime(2026, 12, 13))
+        self.assertFalse([r for r in res if r[1] in ("FAIL", "WARN")], res)
+        s = cc.convergence_derive(self.t)
+        self.assertEqual((s["ready_to_close"], s["terminal"]), (True, True))
+
+    def test_it_records_four_decisions_two_of_them_superseded_after_an_objection(self):
+        s = cc.convergence_derive(self.t)
+        self.assertEqual((s["messages"], s["roster"], s["humans"], s["dispositions"]), (21, ["Theo", "Priya", "Hana"], ["Scott"], []))
+        live = [d["n"] for d in s["decisions"] if d["live"]]
+        self.assertEqual((live, [d["n"] for d in s["decisions"] if d["gone"] == "superseded"]), ([7, 10, 13, 18], [5, 15]))
+        for d in s["decisions"]:
+            if d["live"]:
+                self.assertEqual([r["state"] for r in d["rows"]], ["signed"] * 3, d["n"])
+        # an objection is what led to each replacement: #6 to #5 and #17 to #15
+        self.assertRegex(self.t, r"(?m)^objection: #5 \|")
+        self.assertRegex(self.t, r"(?m)^objection: #15 \|")
+
+    def test_only_the_recorded_names_and_no_paths_or_addresses(self):
+        used = set(re.findall(r"(?m)^### Message \d+ — (.+?) — ", self.t))
+        for line in re.findall(r"(?m)^(?:participants|humans|coordinator):\s*(.+)$", self.t):
+            used |= {x.strip() for x in line.split(",")}
+        self.assertEqual(used, {"Theo", "Priya", "Hana", "Scott"})
+        # the agents' own guardrail text quotes the pattern `C:\Users\...`; nothing else in the file is a drive path
+        self.assertNotRegex(self.t.replace("`C:\\Users\\...`", ""), r"[A-Za-z]:\\")
+        self.assertEqual({m.split("@")[1] for m in re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", self.t)}, {"example.invalid"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
