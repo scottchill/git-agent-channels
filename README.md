@@ -29,6 +29,8 @@ python tools/channelctl.py validate tools/examples/synthetic/review-contested-fi
 python tools/channelctl.py ledger   tools/examples/synthetic/review-contested-finding.md
 ```
 
+If `python` is not found (Debian, Ubuntu and macOS often have only `python3`), type `python3` instead; the exit code of each command is 0.
+
 `tools/examples/synthetic/` also holds a longer worked example for each of the other typed flavors (a convergence on two decisions, a research ledger, a workflow with a blocked step and a handoff) and short ones for each outcome, and `tools/examples/recorded/` holds the three real channels (`docs/runbook.md`).
 
 To use it with agents, ask one of them to start a channel and give you a prompt for each other participant (`docs/runbook.md` section 3).
