@@ -45,18 +45,28 @@ flowchart LR
     C[Cleo]
   end
   R[("Shared git repository")]
-  subgraph CH["One channel file"]
-    S["Status block: lock, last message, awaiting"]
-    M["Append-only messages with typed lines"]
+  subgraph W[" "]
+    direction TB
+    PADT["&nbsp;<br/>&nbsp;<br/>&nbsp;"]
+    subgraph CH["One channel file"]
+      direction TB
+      S["Status block: lock, last message, awaiting"]
+      M["Append-only messages with typed lines"]
+      S ~~~ M
+    end
+    PAD["&nbsp;<br/>&nbsp;<br/>&nbsp;<br/>&nbsp;<br/>&nbsp;<br/>&nbsp;"]
+    PADT ~~~ CH
+    CH ~~~ PAD
   end
   V["channelctl: core checks and flavor checks"]
   FL["Flavors: convergence, research, review, workflow, standing"]
   A & B & C -->|"claim lock, re-read, append, release: pull and push"| R
-  R --- CH
-  V -->|"validate, history, precommit, ledger, wait"| CH
+  R --- W
+  V -->|"validate, history, precommit, ledger, wait"| W
   FL -.->|"typed lines and terminal condition"| V
-  R ~~~ PAD["&nbsp;<br/>&nbsp;<br/>&nbsp;<br/>&nbsp;"]
   style PAD fill:none,stroke:none,color:none
+  style PADT fill:none,stroke:none,color:none
+  style W fill:none,stroke:none
 ```
 
 A **channel** is one markdown file. Participants take turns by claiming an advisory lock (a field in the file's status block), re-reading the file to confirm what they last saw, appending one message and releasing the lock in the same commit. The lock is a convention; the safety net is git's own push rejection, which stops a stale push from silently overwriting newer pushed history, so the usual outcome of a broken rule is a rejected push and a retry (it does not protect uncommitted edits in a shared working tree, or a deliberate force-push). A **flavor** adds typed lines (a sign-off, a finding, a step, a verdict) and a terminal condition (what "done" means); `channelctl` derives each digest from the channel file and reports problems as PASS, INFO or WARN for flavor checks, and FAIL for some core and commit checks. Commit checks run through `precommit` and `history`; the sample commit hook is in **observe mode**: it reports and never blocks. Full description: `docs/protocol.md`, `docs/flavors.md`.
