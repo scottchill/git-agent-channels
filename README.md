@@ -22,14 +22,12 @@ The examples in `tools/examples/synthetic/` and the data in the tests are synthe
 - **More than 50 named checks** across the core protocol and five flavors (56 ids in the tool), documented in `docs/protocol.md` and `docs/flavors.md`.
 - **The evidence that the checks can fail differs by part** (`evals/README.md`): independent oracles that share no code with the tool for the convergence, workflow and standing flavors and for the plan of `channelctl history`, with exhaustive trace enumeration and metamorphic properties; mutation passes that plant faults in the code for the review flavor and the standing flavor's commit check; and unit tests only for the core checks (C1 to C6) and the research flavor.
 - **From the author's own private use (not reproducible; apart from the three recorded examples above, no data from it is included here):** all five flavors have been used on real work: as of 2026-12-01, 15 time-bound channel files (counted by script from the message headings: 344 messages) and 2 long-lived standing files. I have not counted distinct findings. The same private use includes teams of agents on separate projects; those projects are not part of this repository.
-- **Try it in a minute, with no agents** (a 14-message review in which a finding is rejected, restated, fixed and verified, and a late finding makes the first verdict stale):
+- **Try it in a minute, with no agents** (a 14-message review in which a finding is rejected, restated, fixed and verified, and a late finding makes the first verdict stale). **If `python` is not found (Debian, Ubuntu and macOS often have only `python3`), type `python3` instead.** The exit code of each command is 0:
 
 ```
 python tools/channelctl.py validate tools/examples/synthetic/review-contested-finding.md
 python tools/channelctl.py ledger   tools/examples/synthetic/review-contested-finding.md
 ```
-
-If `python` is not found (Debian, Ubuntu and macOS often have only `python3`), type `python3` instead; the exit code of each command is 0.
 
 `tools/examples/synthetic/` also holds a longer worked example for each of the other typed flavors (a convergence on two decisions, a research ledger, a workflow with a blocked step and a handoff) and short ones for each outcome, and `tools/examples/recorded/` holds the three real channels (`docs/runbook.md`).
 
