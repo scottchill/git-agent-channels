@@ -55,6 +55,8 @@ flowchart LR
   R --- CH
   V -->|"validate, history, precommit, ledger, wait"| CH
   FL -.->|"typed lines and terminal condition"| V
+  R ~~~ PAD["&nbsp;<br/>&nbsp;<br/>&nbsp;<br/>&nbsp;"]
+  style PAD fill:none,stroke:none,color:none
 ```
 
 A **channel** is one markdown file. Participants take turns by claiming an advisory lock (a field in the file's status block), re-reading the file to confirm what they last saw, appending one message and releasing the lock in the same commit. The lock is a convention; the safety net is git's own push rejection, which stops a stale push from silently overwriting newer pushed history, so the usual outcome of a broken rule is a rejected push and a retry (it does not protect uncommitted edits in a shared working tree, or a deliberate force-push). A **flavor** adds typed lines (a sign-off, a finding, a step, a verdict) and a terminal condition (what "done" means); `channelctl` derives each digest from the channel file and reports problems as PASS, INFO or WARN for flavor checks, and FAIL for some core and commit checks. Commit checks run through `precommit` and `history`; the sample commit hook is in **observe mode**: it reports and never blocks. Full description: `docs/protocol.md`, `docs/flavors.md`.
